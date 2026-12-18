@@ -1,0 +1,283 @@
+name: Build ImmortalWrt for CMCC RAX3000M NAND (ubootmod)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "تاغ ImmortalWrt المطابق لجهازك (v23.05.1)"
+        required: false
+        default: "v23.05.1"
+        type: string
+      custom_5g_channels:
+        description: "نطاق الترددات بالميغاهرتز (الافتراضي 5000-6000 بخطوة 5)"
+        required: false
+        default: "5000-6000:5"
+        type: string
+      clean_build:
+        description: "تفعيل وضع التنظيف الكامل (حذف الكاش وبناء من الصفر)"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "إنشاء GitHub Release تلقائياً"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  TARGET_PROFILE: cmcc_rax3000m-nand-ubootmod
+  TARGET_DIR: bin/targets/mediatek/filogic
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            ecj fastjar flex gawk gettext git gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils qemu-utils re2c rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev \
+            zstd
+
+      - name: Clone ImmortalWrt source
+        run: |
+          rm -rf immortalwrt
+          git clone --depth 1 --branch "${{ github.event.inputs.tag || 'v23.05.1' }}" \
+            https://github.com/immortalwrt/immortalwrt.git immortalwrt
+
+      - name: Update and install feeds
+        run: |
+          cd immortalwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target and packages
+        run: |
+          cd immortalwrt
+          cat > .config << 'EOF'
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m-nand-ubootmod=y
+          CONFIG_PACKAGE_kmod-mt7915e=y
+          CONFIG_PACKAGE_kmod-mt7981-firmware=y
+          CONFIG_PACKAGE_mt7981-wo-firmware=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          EOF
+          make defconfig
+          grep "DEVICE_cmcc_rax3000m-nand-ubootmod=y" .config
+
+      - name: Generate wireless-regdb and mt76 patches
+        env:
+          CUSTOM_5G_CHANNELS: ${{ github.event.inputs.custom_5g_channels }}
+        run: |
+          cd immortalwrt
+          if [ "${{ github.event.inputs.clean_build }}" = "true" ]; then
+            make dirclean
+          fi
+
+          make package/firmware/wireless-regdb/prepare V=s
+          make package/kernel/mt76/prepare V=s
+
+          python3 - << 'PYEOF'
+          import glob, os, re, shutil, subprocess, sys
+
+          custom_raw = os.environ.get("CUSTOM_5G_CHANNELS", "5000-6000:5").strip()
+          freqs = []
+          for token in custom_raw.split(","):
+              token = token.strip()
+              if not token:
+                  continue
+              if "-" in token:
+                  if ":" in token:
+                      rng_part, step_str = token.split(":", 1)
+                      step = int(step_str.strip())
+                  else:
+                      rng_part, step = token, 5
+                  start_s, end_s = rng_part.split("-", 1)
+                  start, end = int(start_s.strip()), int(end_s.strip())
+                  if step <= 0 or start > end:
+                      print(f"ERROR: Invalid range '{token}'")
+                      sys.exit(1)
+                  for f in range(start, end + 1, step):
+                      freqs.append(f)
+              else:
+                  freqs.append(int(token))
+
+          seen = set()
+          final_freqs = []
+          for f in freqs:
+              if f < 4900 or f > 6100 or (f - 5000) % 5 != 0:
+                  print(f"ERROR: Frequency {f} MHz must be between 4900-6100 MHz and divisible by 5.")
+                  sys.exit(1)
+              if f not in seen:
+                  final_freqs.append(f)
+                  seen.add(f)
+
+          if not final_freqs:
+              print("ERROR: Channel list is empty!")
+              sys.exit(1)
+
+          print(f"Total 5GHz channels to inject into mt76: {len(final_freqs)}")
+
+          mt_dirs = sorted(glob.glob("build_dir/target-*/linux-mediatek_filogic/mt76-*"))
+          if not mt_dirs:
+              print("ERROR: mt76 build_dir not found")
+              sys.exit(1)
+          mt_root = mt_dirs[-1]
+
+          mac_path = os.path.join(mt_root, "mac80211.c")
+          if not os.path.isfile(mac_path):
+              sub = sorted(glob.glob(os.path.join(mt_root, "*/mac80211.c")))
+              if not sub:
+                  print("ERROR: mac80211.c not found inside", mt_root)
+                  sys.exit(1)
+              mac_path = sub[-1]
+
+          with open(mac_path, "r") as fp:
+              mac_src = fp.read()
+
+          m_def = re.search(r"#define\s+CHAN5G\s*\(([^)]+)\)", mac_src)
+          if m_def and len(m_def.group(1).split(",")) >= 3:
+              chan5g_fmt = "\tCHAN5G({ch}, {fq}, 0),"
+          else:
+              chan5g_fmt = "\tCHAN5G({ch}, {fq}),"
+
+          m5g = re.search(r"(static\s+const\s+struct\s+ieee80211_channel\s+mt76_channels_5ghz\[\]\s*=\s*\{)(.*?)(\};)", mac_src, re.S)
+          if not m5g:
+              print("ERROR: Could not find mt76_channels_5ghz in mac80211.c")
+              sys.exit(1)
+
+          shutil.copy2(mac_path, mac_path + ".orig")
+          new_body = "\n" + "\n".join([chan5g_fmt.format(ch=(fq - 5000) // 5, fq=fq) for fq in final_freqs]) + "\n"
+          mac_new = mac_src[:m5g.start(2)] + new_body + mac_src[m5g.end(2):]
+          with open(mac_path, "w") as fp:
+              fp.write(mac_new)
+
+          rel = os.path.relpath(mac_path, mt_root)
+          os.makedirs("package/kernel/mt76/patches", exist_ok=True)
+          mt_patch = "package/kernel/mt76/patches/999-superchannel-5ghz.patch"
+          res = subprocess.run(["diff", "-u", f"{rel}.orig", rel], cwd=mt_root, capture_output=True, text=True)
+          os.remove(mac_path + ".orig")
+          if res.stdout:
+              lines = res.stdout.splitlines()
+              lines[0] = f"--- a/{rel}"
+              lines[1] = f"+++ b/{rel}"
+              with open(mt_patch, "w") as fp:
+                  fp.write("\n".join(lines) + "\n")
+          print("Generated", mt_patch)
+
+          reg_dirs = sorted(glob.glob("build_dir/target-*/wireless-regdb-*"))
+          if not reg_dirs:
+              print("ERROR: wireless-regdb build_dir not found")
+              sys.exit(1)
+          reg_root = reg_dirs[-1]
+          db_path = os.path.join(reg_root, "db.txt")
+          shutil.copy2(db_path, db_path + ".orig")
+          with open(db_path, "r") as fp:
+              db_src = fp.read()
+
+          min_reg = min(4990, min(final_freqs) - 10)
+          max_reg = max(6010, max(final_freqs) + 10)
+          new_rule = f"\t({min_reg} - {max_reg} @ 160), (30)"
+
+          target_prefixes = ("country 00:", "country US:", "country CN:")
+          out_lines = []
+          in_target_country = False
+          inserted_rule = False
+          for line in db_src.splitlines(keepends=True):
+              if line.startswith("country "):
+                  if in_target_country and not inserted_rule:
+                      out_lines.append(new_rule + "\n")
+                  in_target_country = line.startswith(target_prefixes)
+                  inserted_rule = False
+                  out_lines.append(line)
+                  continue
+              if in_target_country:
+                  stripped = line.strip()
+                  if not stripped:
+                      if not inserted_rule:
+                          out_lines.append(new_rule + "\n")
+                          inserted_rule = True
+                      in_target_country = False
+                      out_lines.append(line)
+                      continue
+                  m_freq = re.match(r"^\((\d+)\s*-", stripped)
+                  if m_freq:
+                      f_start = int(m_freq.group(1))
+                      if 4000 <= f_start <= 7200:
+                          if not inserted_rule:
+                              out_lines.append(new_rule + "\n")
+                              inserted_rule = True
+                          continue
+              out_lines.append(line)
+          if in_target_country and not inserted_rule:
+              out_lines.append(new_rule + "\n")
+
+          db_new = "".join(out_lines)
+          if db_new == db_src:
+              print("ERROR: Failed to patch country 00/US/CN in db.txt")
+              sys.exit(1)
+
+          with open(db_path, "w") as fp:
+              fp.write(db_new)
+
+          os.makedirs("package/firmware/wireless-regdb/patches", exist_ok=True)
+          reg_patch = "package/firmware/wireless-regdb/patches/999-superchannel.patch"
+          res = subprocess.run(["diff", "-u", "db.txt.orig", "db.txt"], cwd=reg_root, capture_output=True, text=True)
+          os.remove(db_path + ".orig")
+          if res.stdout:
+              lines = res.stdout.splitlines()
+              lines[0] = "--- a/db.txt"
+              lines[1] = "+++ b/db.txt"
+              with open(reg_patch, "w") as fp:
+                  fp.write("\n".join(lines) + "\n")
+          print("Generated", reg_patch)
+          PYEOF
+
+          make package/firmware/wireless-regdb/clean
+          make package/kernel/mt76/clean
+
+      - name: Download packages and compile firmware
+        run: |
+          cd immortalwrt
+          make download -j$(nproc)
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-rax3000m-nand-ubootmod
+          path: immortalwrt/${{ env.TARGET_DIR }}/*
+
+      - name: Create GitHub Release (optional)
+        if: ${{ github.event.inputs.create_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rax3000m-${{ github.event.inputs.tag || 'v23.05.1' }}-${{ github.run_number }}
+          files: immortalwrt/${{ env.TARGET_DIR }}/*
